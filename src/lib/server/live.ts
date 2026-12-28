@@ -14,10 +14,10 @@ import type { Role } from "@/lib/catalog/types";
 import { getSql } from "@/lib/db";
 import { decideListCache } from "@/lib/server/live-cache-state";
 
-/** Serve cached lists for 10 minutes. */
-const TTL_MS = 10 * 60 * 1000;
+/** Serve cached lists for 30 minutes (the snapshot is shared through Postgres). */
+const TTL_MS = 30 * 60 * 1000;
 /** Soft age: still return stale immediately while a refresh runs. */
-const STALE_MS = 60 * 60 * 1000;
+const STALE_MS = 6 * 60 * 60 * 1000;
 /** Per-board timeout for the list path (was 12s - too slow on hard refresh). */
 const LIST_FETCH_MS = 4_000;
 /** Detail fetches can afford a bit more. */

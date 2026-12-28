@@ -27,7 +27,12 @@ export function useLiveRoles(initial?: Role[]) {
   const seeded = initial?.length ? initial : clientCache?.value;
   const [live, setLive] = useState<Role[]>(seeded ?? []);
   const [ready, setReady] = useState(!!seeded);
+  // The server already rendered rows from the shared live snapshot, so asking
+  // for them again on mount would only add a second function invocation and a
+  // database wake-up per page view. Pages without server rows still fetch.
+  const hasInitial = Boolean(initial?.length);
   useEffect(() => {
+    if (hasInitial) return;
     let on = true;
     loadClientLiveRoles()
       .then((rows) => {
@@ -43,6 +48,6 @@ export function useLiveRoles(initial?: Role[]) {
       on = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- seed once per mount
-  }, []);
+  }, [hasInitial]);
   return { live, ready };
 }
