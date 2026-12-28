@@ -11,6 +11,8 @@ import {
   type LeverJob,
 } from "@/lib/catalog/greenhouse";
 import type { Role } from "@/lib/catalog/types";
+import { getSql } from "@/lib/db";
+import { decideListCache } from "@/lib/server/live-cache-state";
 
 /** Serve cached lists for 10 minutes. */
 const TTL_MS = 10 * 60 * 1000;
@@ -25,6 +27,47 @@ type Cache<T> = { at: number; value: T };
 let listCache: Cache<Role[]> | undefined;
 let listInflight: Promise<Role[]> | undefined;
 const jobCache = new Map<string, Cache<Role>>();
+
+/**
+ * Shared crawl snapshot (table `live_roles_cache`, migration 0003).
+ *
+ * Serverless instances are ephemeral: an in-process cache only helps a warm
+ * isolate, so every cold start used to re-fetch and re-map all twenty employer
+ * boards. Reading the last snapshot from Postgres makes the crawl cost one
+ * small query per cold start, and the refresh is shared by every instance.
+ */
+const SHARED_CACHE_KEY = "live_roles:v1";
+
+async function readSharedListCache(): Promise<Cache<Role[]> | undefined> {
+  try {
+    const sql = await getSql();
+    const rows = await sql<{ payload: string; fetched_at_ms: number }>`
+      select payload, fetched_at_ms from live_roles_cache where key = ${SHARED_CACHE_KEY}
+    `;
+    const row = rows[0];
+    if (!row) return undefined;
+    const value = JSON.parse(row.payload) as unknown;
+    const at = Number(row.fetched_at_ms);
+    if (!Array.isArray(value) || !Number.isFinite(at)) return undefined;
+    return { at, value: value as Role[] };
+  } catch {
+    return undefined; // best effort: a miss falls back to a normal crawl
+  }
+}
+
+async function writeSharedListCache(entry: Cache<Role[]>): Promise<void> {
+  try {
+    const sql = await getSql();
+    await sql`
+      insert into live_roles_cache (key, payload, fetched_at_ms)
+      values (${SHARED_CACHE_KEY}, ${JSON.stringify(entry.value)}, ${Math.round(entry.at)})
+      on conflict (key) do update
+        set payload = excluded.payload, fetched_at_ms = excluded.fetched_at_ms
+    `;
+  } catch {
+    // best effort: the in-process cache still serves this instance
+  }
+}
 
 function httpsUrl(host: string, path: string): URL {
   const u = new URL(`https://${host}${path}`);
@@ -107,8 +150,14 @@ async function refreshAllLiveRoles(): Promise<Role[]> {
     try {
       const results = await Promise.allSettled(BOARDS.map((b) => loadBoard(b)));
       const roles = results.flatMap((r) => (r.status === "fulfilled" ? r.value : []));
+      if (roles.length === 0) {
+        // Whole crawl failed (ATS outage): keep serving the last good list.
+        return listCache?.value ?? roles;
+      }
       roles.sort((a, b) => +new Date(b.publishedAt) - +new Date(a.publishedAt));
-      listCache = { at: Date.now(), value: roles };
+      const entry: Cache<Role[]> = { at: Date.now(), value: roles };
+      listCache = entry;
+      await writeSharedListCache(entry);
       return roles;
     } finally {
       listInflight = undefined;
@@ -118,12 +167,17 @@ async function refreshAllLiveRoles(): Promise<Role[]> {
 }
 
 export async function loadAllLiveRoles(): Promise<Role[]> {
-  const now = Date.now();
-  if (listCache && now - listCache.at < TTL_MS) return listCache.value;
-  // Stale-while-revalidate: return last good list immediately on warm isolates.
-  if (listCache && now - listCache.at < STALE_MS) {
-    void refreshAllLiveRoles();
-    return listCache.value;
+  // Cold instance: pick up the snapshot shared through the database.
+  if (!listCache) listCache = await readSharedListCache();
+  const cached = listCache;
+  if (cached) {
+    const state = decideListCache(cached.at, Date.now(), TTL_MS, STALE_MS);
+    if (state === "fresh") return cached.value;
+    // Stale-while-revalidate: return the last good list immediately while a refresh runs.
+    if (state === "stale") {
+      void refreshAllLiveRoles();
+      return cached.value;
+    }
   }
   return refreshAllLiveRoles();
 }
